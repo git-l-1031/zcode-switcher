@@ -28,7 +28,7 @@ git tag v1.1.8
 git push origin v1.1.8
 ```
 
-GitHub Actions 会读取 `docs/changelog.md` 里同版本小节作为 Release 说明，并上传安装包和 `latest.json`。
+当前正式发布采用本地构建、手动签名上传流程，Release 自动工作流保持关闭。标签与源码从干净发布目录推送；安装包、签名和 `latest.json` 作为 Release 附件上传，核对后再发布草稿。更新说明读取 `docs/changelog.md` 里同版本小节。
 
 ## 更新日志格式
 

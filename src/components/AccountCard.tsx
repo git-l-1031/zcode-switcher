@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useRef, useState } from "react";
 import {
   MoreVertical,
   RefreshCw,
@@ -10,6 +10,8 @@ import {
   CheckCircle2,
 } from "lucide-react";
 import type { ProfileView, QuotaInfo } from "../lib/api";
+import { isUnsupportedCredentialError } from "../lib/api";
+import { planExpiration } from "../lib/planExpiration";
 import { gradientFor, initialOf } from "../lib/avatar";
 import { QuotaBar } from "./QuotaBar";
 import { formatText, getTexts, type Language } from "../i18n";
@@ -18,6 +20,7 @@ interface Props {
   profile: ProfileView;
   index: number;
   busy: boolean;
+  switchDisabled?: boolean;
   viewMode?: "card" | "list";
   quota?: QuotaInfo;
   quotaLoading?: boolean;
@@ -33,17 +36,9 @@ interface Props {
 }
 
 /** 格式化日期：YYYY-MM-DD */
-function formatDate(ts: number): string {
-  if (!ts) return "";
-  const d = new Date(ts * 1000);
+function formatDate(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-
-/** 计算到期剩余天数（向上取整，<0 表示已过期） */
-function daysLeft(endsAt: number): number {
-  const ms = endsAt * 1000 - Date.now();
-  return Math.ceil(ms / 86400000);
 }
 
 /** quota 错误 → {文本, 颜色类}：超时/未登录/缓存额度黄，其它红 */
@@ -53,6 +48,9 @@ function describeQuotaError(
   hasDisplayableQuota: boolean,
   isActiveProfile: boolean
 ): { text: string; className: string; title: string } {
+  if (isUnsupportedCredentialError(error)) {
+    return { text: t.quotaUnsupportedFormat, className: "text-warn", title: t.unsupportedCredentials };
+  }
   const lower = error.toLowerCase();
   const isTimeout = error.includes("请求超时") || lower.includes("timeout");
   const isRateLimited =
@@ -86,13 +84,11 @@ function describeQuotaError(
 }
 
 function planBadgeClass(status?: string | null): string {
-  const s = (status || "").toLowerCase();
-  if (s.includes("active") || s.includes("有效") || s === "running") {
-    return "bg-ok/15 text-ok";
-  }
-  if (s.includes("expire") || s.includes("过期") || s.includes("expired")) {
+  const s = (status || "").trim().toLowerCase();
+  if (s.includes("expire") || s.includes("过期") || s === "inactive") {
     return "bg-danger/15 text-danger";
   }
+  if (s === "active" || s === "有效" || s === "running") return "bg-ok/15 text-ok";
   return "bg-accent/15 text-accent";
 }
 
@@ -100,6 +96,7 @@ function AccountCard({
   profile,
   index,
   busy,
+  switchDisabled = false,
   viewMode = "card",
   quota,
   quotaLoading,
@@ -113,6 +110,7 @@ function AccountCard({
   language,
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
   const t = getTexts(language);
 
   const hasEmail = !!profile.email;
@@ -127,28 +125,27 @@ function AccountCard({
     : profile.short_id
     ? formatText(t.idPrefix, { id: profile.short_id })
     : t.noIdentity;
-  const initialSource = identityText || profile.name;
+  const initialSource = hideIdentity ? profile.name : identityText || profile.name;
 
   // 到期槽位：缺数据用 "—" 占位，保持行高一致
   const endsAt = quota?.plan_ends_at ?? null;
   let dateText: string;
   let dateColor = "text-text-muted";
-  if (endsAt) {
-    const dl = daysLeft(endsAt);
-    if (dl < 0) {
-      dateText = formatText(t.expiredAt, { date: formatDate(endsAt) });
+  const expiration = endsAt ? planExpiration(endsAt) : null;
+  if (expiration) {
+    const { expired, daysUntil, date: expirationDate } = expiration;
+    const date = formatDate(expirationDate);
+    if (expired) {
+      dateText = formatText(t.expiredAt, { date });
       dateColor = "text-danger/90";
-    } else if (dl === 0) {
-      dateText = formatText(t.expiresToday, { date: formatDate(endsAt) });
+    } else if (daysUntil === 0) {
+      dateText = formatText(t.expiresToday, { date });
       dateColor = "text-warn";
-    } else if (dl <= 3) {
-      dateText = formatText(t.expiresInDays, {
-        days: dl,
-        date: formatDate(endsAt),
-      });
+    } else if (daysUntil <= 3) {
+      dateText = formatText(t.expiresInDays, { days: daysUntil, date });
       dateColor = "text-warn";
     } else {
-      dateText = formatText(t.expiresAt, { date: formatDate(endsAt) });
+      dateText = formatText(t.expiresAt, { date });
     }
   } else {
     dateText = "—";
@@ -199,7 +196,7 @@ function AccountCard({
               </span>
               {profile.active && (
                 <span className="shrink-0 rounded-full bg-ok/15 px-1.5 py-0.5 text-[9px] font-bold text-ok">
-                  {t.activeBadge}
+                  {t.localAccountBadge}
                 </span>
               )}
             </div>
@@ -228,9 +225,7 @@ function AccountCard({
         {/* 中部：额度区，缺数据画骨架 */}
         <div className="mt-3 flex min-h-0 flex-col gap-1.5 overflow-hidden border-t border-base-border/70 pt-2.5">
           {hasQuotaBars
-            ? quota!.balances
-                .slice(0, 2)
-                .map((b, i) => (
+            ? quota!.balances.map((b, i) => (
                   <QuotaBar key={`${b.show_name}-${i}`} item={b} compact />
                 ))
             : [0, 1].map((i) => (
@@ -276,6 +271,7 @@ function AccountCard({
               onRefreshQuota(profile.id);
             }}
             title={t.refreshQuota}
+            aria-busy={quotaLoading}
             className="focus-ring flex h-8 w-8 items-center justify-center rounded-lg text-text-secondary transition hover:bg-base-cardhover hover:text-text-primary active:scale-[0.92]"
           >
             <RefreshCw size={14} className={quotaLoading ? "animate-spin" : ""} />
@@ -316,20 +312,21 @@ function AccountCard({
 
           {profile.active ? (
             <span
-              title={t.currentAccount}
+              title={t.localAccountBadge}
               className="flex h-8 w-8 items-center justify-center rounded-lg bg-ok/15 text-ok"
             >
               <CheckCircle2 size={15} />
             </span>
           ) : (
             <button
-              disabled={busy}
+              disabled={busy || switchDisabled}
               title={t.switchAccount}
+              aria-label={t.switchAccount}
               onClick={(e) => {
                 e.stopPropagation();
                 onSwitch(profile.id);
               }}
-              className="focus-ring flex h-8 w-8 items-center justify-center rounded-lg bg-accent/15 text-accent transition hover:bg-accent hover:text-white active:scale-[0.92] disabled:opacity-50 disabled:active:scale-100"
+              className="focus-ring flex h-8 w-8 items-center justify-center rounded-lg bg-accent/15 text-accent transition enabled:hover:bg-accent enabled:hover:text-white active:scale-[0.92] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100"
             >
               <LogIn size={15} />
             </button>
@@ -387,7 +384,7 @@ function AccountCard({
             </span>
             {profile.active && (
               <span className="shrink-0 rounded-full bg-ok/15 px-2 py-0.5 text-[11px] font-bold text-ok">
-                ● {t.activeBadge}
+                ● {t.localAccountBadge}
               </span>
             )}
             {quota?.plan_name && (
@@ -422,16 +419,17 @@ function AccountCard({
         <div className={`flex shrink-0 items-center ${isListView ? "gap-1" : "gap-2"}`}>
           {profile.active ? (
             <span className="flex items-center gap-1.5 rounded-lg bg-ok/15 px-3 py-2 text-xs font-bold text-ok">
-              <span className="h-1.5 w-1.5 rounded-full bg-ok" /> {t.currentAccount}
+              <span className="h-1.5 w-1.5 rounded-full bg-ok" /> {t.localAccountBadge}
             </span>
           ) : (
             <button
-              disabled={busy}
+              disabled={busy || switchDisabled}
+              aria-label={t.switchAccount}
               onClick={(e) => {
                 e.stopPropagation();
                 onSwitch(profile.id);
               }}
-              className={`focus-ring flex items-center gap-1.5 rounded-lg bg-accent font-bold text-white shadow transition hover:bg-accent-hover active:scale-[0.97] disabled:opacity-50 disabled:active:scale-100 ${
+              className={`focus-ring flex items-center gap-1.5 rounded-lg bg-accent font-bold text-white shadow transition enabled:hover:bg-accent-hover active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100 ${
                 isListView ? "px-3 py-1.5 text-xs" : "px-4 py-2 text-sm"
               }`}
             >
@@ -445,19 +443,29 @@ function AccountCard({
               onRefreshQuota(profile.id);
             }}
             title={t.refreshQuota}
+            aria-busy={quotaLoading}
             className="focus-ring flex h-9 w-9 items-center justify-center rounded-lg text-text-secondary transition hover:bg-base-cardhover hover:text-text-primary active:scale-[0.92]"
           >
             <RefreshCw size={15} className={quotaLoading ? "animate-spin" : ""} />
           </button>
 
-          <div className="relative">
+          <div className="relative" onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setMenuOpen(false);
+          }} onKeyDown={(e) => {
+            if (e.key === "Escape" && menuOpen) {
+              e.stopPropagation();
+              setMenuOpen(false);
+              menuTrigger.current?.focus();
+            }
+          }}>
             <button
+              ref={menuTrigger}
               onClick={(e) => {
                 e.stopPropagation();
                 setMenuOpen((v) => !v);
               }}
-              onBlur={() => setTimeout(() => setMenuOpen(false), 150)}
               title={t.more}
+              aria-expanded={menuOpen}
               className="focus-ring flex h-9 w-9 items-center justify-center rounded-lg text-text-secondary transition hover:bg-base-cardhover hover:text-text-primary active:scale-[0.92]"
             >
               <MoreVertical size={18} />
@@ -465,32 +473,32 @@ function AccountCard({
             {menuOpen && (
               <div className="fade-in absolute right-0 top-11 z-40 w-36 overflow-hidden rounded-xl border border-base-border bg-base-card py-1 shadow-2xl">
                 <button
-                  onMouseDown={(e) => {
-                    e.preventDefault();
+                  onClick={() => {
+                    menuTrigger.current?.focus();
                     setMenuOpen(false);
                     onRename(profile.id);
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-text-primary transition hover:bg-base-cardhover"
+                  className="focus-ring flex w-full items-center gap-2 px-3 py-2 text-sm text-text-primary transition hover:bg-base-cardhover"
                 >
                   <Pencil size={14} /> {t.rename}
                 </button>
                 <button
-                  onMouseDown={(e) => {
-                    e.preventDefault();
+                  onClick={() => {
+                    menuTrigger.current?.focus();
                     setMenuOpen(false);
                     onExport(profile.id);
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-text-primary transition hover:bg-base-cardhover"
+                  className="focus-ring flex w-full items-center gap-2 px-3 py-2 text-sm text-text-primary transition hover:bg-base-cardhover"
                 >
                   <Upload size={14} /> {t.exportJson}
                 </button>
                 <button
-                  onMouseDown={(e) => {
-                    e.preventDefault();
+                  onClick={() => {
+                    menuTrigger.current?.focus();
                     setMenuOpen(false);
                     onDelete(profile.id);
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-danger transition hover:bg-danger/10"
+                  className="focus-ring flex w-full items-center gap-2 px-3 py-2 text-sm text-danger transition hover:bg-danger/10"
                 >
                   <Trash2 size={14} /> {t.deleteProfile}
                 </button>
@@ -507,7 +515,7 @@ function AccountCard({
             isListView ? "pt-2" : "pt-3"
           }`}
         >
-          {quota!.balances.slice(0, isListView ? 2 : 4).map((b, i) => (
+          {quota!.balances.map((b, i) => (
             <QuotaBar key={`${b.show_name}-${i}`} item={b} />
           ))}
           {showQuotaLoading ? (

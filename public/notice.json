@@ -2,16 +2,16 @@
   "enabled": true,
   "notices": [
     {
-      "id": "release-1.1.12-2026-10-26",
+      "id": "release-1.1.13-2026-11-30",
       "kind": "system",
       "title": {
-        "zh": "1.1.12 更新说明"
+        "zh": "1.1.13 更新说明"
       },
       "body": {
-        "zh": "修复当前账号识别，兼容 BigModel 新版用户资料。低额度自动切换支持自定义模型，阈值与悬浮窗统计同步跟随所选模型。"
+        "zh": "修复新版 ZCode 无法保存当前账号的问题，兼容 Windows 系统凭据和国内登录账号。默认额度模型更新为 GLM-5.4，并修复额度刷新、零额度和到期时间显示问题。"
       },
       "level": "info",
-      "date": "2026-10-26",
+      "date": "2026-11-30",
       "showOnce": true,
       "showOnStartup": true
     }

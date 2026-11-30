@@ -37,7 +37,7 @@ const bundled = await build({
     },
   }],
 });
-const { useStore, modelRemaining, computeModelPoolStats } = await import(
+const { useStore, modelRemaining, computeModelPoolStats, modelQuotaOptions } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString("base64")}`
 );
 const initial = useStore.getState();
@@ -69,10 +69,10 @@ beforeEach(() => {
   });
 });
 
-test("legacy switch and threshold settings survive, with the original model as default", () => {
+test("legacy switch and threshold settings survive; unconfigured default is GLM-5.4", () => {
   assert.equal(initial.autoSwitchEnabled, true);
   assert.equal(initial.autoSwitchThresholdWan, 42);
-  assert.equal(initial.autoSwitchModel, "GLM-5.2");
+  assert.equal(initial.autoSwitchModel, "GLM-5.4");
 });
 
 test("new model selects the account with its highest quota, independently of old model quotas", async () => {
@@ -126,6 +126,16 @@ test("model matching ignores case and surrounding spaces, and keeps distinct mod
   assert.equal(modelRemaining(q, " glm-next "), 200_000);
   assert.equal(modelRemaining(q, "GLM"), null);
   assert.equal(modelRemaining(q, ""), null);
+});
+
+test("5.4, 5.3 and Flash use distinct quotas, not shared plan usage", () => {
+  const q = quota(balance("glm5.4", 2_000_000), balance("GLM-5.3-Flash", 50), balance("Weekly usage", 200));
+  assert.equal(modelRemaining(q, " GLM 5.4 "), 2_000_000);
+  assert.equal(modelRemaining(q, "GLM-5.3"), null);
+  assert.equal(modelRemaining(quota(balance("Weekly usage", 200)), "GLM-5.4"), null);
+  assert.deepEqual(modelQuotaOptions("GLM-5.2", { first: q }), [
+    "GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.2", "Weekly usage",
+  ]);
 });
 
 test("new model and decimal threshold are persisted without the old 100-wan cap", () => {

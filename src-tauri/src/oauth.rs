@@ -1,12 +1,6 @@
 //! ZCode OAuth 登录导入。
 //!
-//! 旧的 /oauth/cli/init + /oauth/cli/poll 接口已经不可用。新版 ZCode 客户端
-//! 使用 Z.ai 授权码流程：
-//!   1. 打开 chat.z.ai/api/oauth/authorize
-//!   2. 浏览器通过 zcode://oauth/callback 回调本机应用，拿到 code + state
-//!   3. POST zcode.z.ai/api/v1/oauth/token 交换 ZCode JWT 与 Z.ai access token
-//!   4. POST api.z.ai/api/auth/z/login 把 Z.ai token 换成 ZCode 业务 access token
-//!   5. 组装 portable JSON，复用 profile::import_profile_json 导入账号
+//! Only enabled for a provider-approved Switcher client with its own callback.
 
 use rand::RngCore;
 use reqwest::Client;
@@ -22,8 +16,8 @@ const AUTHORIZE_URL: &str = "https://chat.z.ai/api/oauth/authorize";
 const TOKEN_URL: &str = "https://zcode.z.ai/api/v1/oauth/token";
 const USERINFO_URL: &str = "https://chat.z.ai/api/oauth/userinfo";
 const BUSINESS_LOGIN_URL: &str = "https://api.z.ai/api/auth/z/login";
-const CLIENT_ID: &str = "client_P8X5CMWmlaRO9gyO-KSqtg";
-const CALLBACK_URI: &str = "zcode://oauth/callback";
+const CALLBACK_SCHEME: &str = "zcode-switcher";
+const CALLBACK_URI: &str = "zcode-switcher://oauth/callback";
 const DEFAULT_DEADLINE_SECONDS: u64 = 600;
 const HTTP_TIMEOUT_SECONDS: u64 = 20;
 
@@ -36,6 +30,7 @@ pub struct OAuthInit {
 
 struct PendingFlow {
     state: String,
+    verifier: String,
     receiver: oneshot::Receiver<Result<CallbackData, String>>,
     callback_sender: Arc<Mutex<Option<oneshot::Sender<Result<CallbackData, String>>>>>,
 }
@@ -47,8 +42,8 @@ struct PendingCallback {
 
 #[derive(Debug)]
 struct CallbackData {
-    code: String,
     state: String,
+    result: Result<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,14 +160,28 @@ fn body_preview(body: &str) -> String {
     body.chars().take(300).collect::<String>()
 }
 
-fn build_authorize_url(state: &str) -> Result<String, String> {
+fn approved_oauth_client() -> Option<&'static str> {
+    option_env!("ZCODE_SWITCHER_OAUTH_CLIENT_ID").map(str::trim).filter(|id| !id.is_empty())
+}
+
+#[tauri::command]
+pub fn oauth_available() -> bool {
+    approved_oauth_client().is_some()
+}
+
+fn build_authorize_url(client_id: &str, state: &str, verifier: &str) -> Result<String, String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
     let mut url =
         reqwest::Url::parse(AUTHORIZE_URL).map_err(|e| format!("授权地址解析失败:{}", e))?;
     url.query_pairs_mut()
         .append_pair("redirect_uri", CALLBACK_URI)
         .append_pair("response_type", "code")
-        .append_pair("client_id", CLIENT_ID)
-        .append_pair("state", state);
+        .append_pair("client_id", client_id)
+        .append_pair("state", state)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
     Ok(url.to_string())
 }
 
@@ -184,7 +193,7 @@ fn callback_channel() -> (
     (Arc::new(Mutex::new(Some(sender))), receiver)
 }
 
-fn callback_data_from_url(raw_url: &str) -> Option<Result<CallbackData, String>> {
+fn callback_data_from_url(raw_url: &str) -> Option<CallbackData> {
     let url = reqwest::Url::parse(raw_url).ok()?;
     if !is_oauth_callback_url(&url) {
         return None;
@@ -206,27 +215,29 @@ fn callback_data_from_url(raw_url: &str) -> Option<Result<CallbackData, String>>
         }
     }
 
+    let state = state.unwrap_or_default().trim().to_string();
+    if state.is_empty() {
+        return None;
+    }
     let error = error.unwrap_or_default().trim().to_string();
-    if !error.is_empty() {
+    let result = if !error.is_empty() {
         let description = error_description.unwrap_or_default().trim().to_string();
         let detail = if description.is_empty() {
             error
         } else {
             format!("{}: {}", error, description)
         };
-        return Some(Err(format!("OAuth 登录被拒绝:{}", detail)));
-    }
-
-    let code = code.or(auth_code).unwrap_or_default().trim().to_string();
-    let state = state.unwrap_or_default().trim().to_string();
-    if code.is_empty() || state.is_empty() {
-        return Some(Err("OAuth 回调缺少 code 或 state".to_string()));
-    }
-    Some(Ok(CallbackData { code, state }))
+        Err(format!("OAuth 登录被拒绝:{}", detail))
+    } else {
+        let code = code.or(auth_code).unwrap_or_default().trim().to_string();
+        if code.is_empty() { return None; }
+        Ok(code)
+    };
+    Some(CallbackData { state, result })
 }
 
 fn is_oauth_callback_url(url: &reqwest::Url) -> bool {
-    if url.scheme() != "zcode" {
+    if url.scheme() != CALLBACK_SCHEME || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
         return false;
     }
 
@@ -243,7 +254,7 @@ fn is_oauth_callback_url(url: &reqwest::Url) -> bool {
 /// 返回值表示该 URL 是否是本应用的 OAuth 回调；普通命令行参数会被忽略。
 pub fn handle_deep_link_url(raw_url: &str) -> bool {
     let raw_url = raw_url.trim().trim_matches(['"', '\'']);
-    let Some(result) = callback_data_from_url(raw_url) else {
+    let Some(callback) = callback_data_from_url(raw_url) else {
         return false;
     };
     let sender = {
@@ -253,18 +264,13 @@ pub fn handle_deep_link_url(raw_url: &str) -> bool {
         let Some(pending) = pending.as_ref() else {
             return true;
         };
-        let result = match result {
-            Ok(callback) if callback.state != pending.state => {
-                Err("OAuth state 校验失败，请重新发起登录".to_string())
-            }
-            other => other,
-        };
+        if callback.state != pending.state { return true; }
         let sender = pending
             .sender
             .lock()
             .ok()
             .and_then(|mut sender| sender.take());
-        sender.map(|sender| (sender, result))
+        sender.map(|sender| (sender, Ok(callback)))
     };
     if let Some((sender, result)) = sender {
         let _ = sender.send(result);
@@ -314,9 +320,11 @@ fn cancel_pending_oauth(message: &str) {
 /// - poll_token = 固定回调地址（保留旧字段名以兼容前端）
 #[tauri::command]
 pub async fn oauth_init() -> Result<OAuthInit, String> {
+    let client_id = approved_oauth_client().ok_or_else(|| "SWITCHER_OAUTH_UNAVAILABLE".to_string())?;
     let state = random_hex(24);
+    let verifier = random_hex(32);
     let (callback_sender, receiver) = callback_channel();
-    let authorize_url = build_authorize_url(&state)?;
+    let authorize_url = build_authorize_url(client_id, &state, &verifier)?;
 
     let mut pending = pending_flow()
         .lock()
@@ -336,6 +344,7 @@ pub async fn oauth_init() -> Result<OAuthInit, String> {
     });
     *pending = Some(PendingFlow {
         state: state.clone(),
+        verifier,
         receiver,
         callback_sender,
     });
@@ -385,6 +394,7 @@ async fn acquire_with_pending(
 ) -> Result<crate::profile::Profile, String> {
     let PendingFlow {
         state,
+        verifier,
         receiver,
         callback_sender: _,
     } = pending;
@@ -399,9 +409,10 @@ async fn acquire_with_pending(
     if callback.state != state {
         return Err("OAuth state 校验失败，请重新发起登录".into());
     }
+    let code = callback.result?;
 
     let client = http_client()?;
-    let token_data = exchange_oauth_token(&client, &callback.code, &state).await?;
+    let token_data = exchange_oauth_token(&client, &code, &state, &verifier).await?;
     let zcode_jwt = token_data
         .token
         .as_deref()
@@ -438,6 +449,7 @@ async fn exchange_oauth_token(
     client: &Client,
     code: &str,
     state: &str,
+    verifier: &str,
 ) -> Result<TokenData, String> {
     let resp = client
         .post(TOKEN_URL)
@@ -446,6 +458,8 @@ async fn exchange_oauth_token(
             "code": code,
             "redirect_uri": CALLBACK_URI,
             "state": state,
+            "code_verifier": verifier,
+            "client_id": approved_oauth_client(),
         }))
         .send()
         .await
@@ -651,41 +665,59 @@ mod tests {
 
     #[test]
     fn authorize_url_uses_registered_callback() {
-        let url = build_authorize_url("state-123").expect("authorize URL should build");
+        let url = build_authorize_url("fixture-client", "state-123", "fixture-verifier")
+            .expect("authorize URL should build");
         let parsed = reqwest::Url::parse(&url).expect("authorize URL should parse");
         let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
 
         assert_eq!(params.get("redirect_uri"), Some(&CALLBACK_URI.to_string()));
         assert_eq!(params.get("state"), Some(&"state-123".to_string()));
         assert_eq!(params.get("response_type"), Some(&"code".to_string()));
-        assert_eq!(params.get("client_id"), Some(&CLIENT_ID.to_string()));
+        assert_eq!(params.get("client_id").map(String::as_str), Some("fixture-client"));
+        assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+        assert_eq!(params["code_challenge"].len(), 43);
+        assert!(!params.contains_key("code_verifier"));
     }
 
     #[test]
     fn parses_success_callback_and_ignores_other_urls() {
         let callback =
-            callback_data_from_url("zcode://oauth/callback?code=abc%20123&state=state-123")
-                .expect("registered callback should be recognized")
-                .expect("valid callback should parse");
-        assert_eq!(callback.code, "abc 123");
+            callback_data_from_url("zcode-switcher://oauth/callback?code=abc%20123&state=state-123")
+                .expect("registered callback should be recognized");
+        assert_eq!(callback.result.unwrap(), "abc 123");
         assert_eq!(callback.state, "state-123");
 
-        let callback = callback_data_from_url("zcode:/oauth/callback?code=abc&state=state-123")
-            .expect("path-style callback should be recognized")
-            .expect("path-style callback should parse");
-        assert_eq!(callback.code, "abc");
+        let callback = callback_data_from_url("zcode-switcher:/oauth/callback?code=abc&state=state-123")
+            .expect("path-style callback should be recognized");
+        assert_eq!(callback.result.unwrap(), "abc");
 
         assert!(callback_data_from_url("https://example.com/oauth/callback").is_none());
+        assert!(callback_data_from_url("zcode://oauth/callback?code=abc&state=state-123").is_none());
+        assert!(callback_data_from_url("zcode-switcher://oauth/callback?error=denied").is_none());
     }
 
     #[test]
     fn parses_oauth_error_callback() {
         let error = callback_data_from_url(
-            "zcode://oauth/callback?error=access_denied&error_description=User%20cancelled",
+            "zcode-switcher://oauth/callback?state=fixture&error=access_denied&error_description=User%20cancelled",
         )
         .expect("registered callback should be recognized")
+        .result
         .expect_err("error callback should fail");
         assert!(error.contains("access_denied"));
         assert!(error.contains("User cancelled"));
+    }
+
+    #[test]
+    fn unrelated_error_callback_does_not_cancel_the_pending_flow() {
+        let (sender, mut receiver) = callback_channel();
+        *pending_callback().lock().unwrap() = Some(PendingCallback {
+            state: "correct".into(), sender,
+        });
+        assert!(handle_deep_link_url("zcode-switcher://oauth/callback?state=other&error=access_denied"));
+        assert!(matches!(receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(handle_deep_link_url("zcode-switcher://oauth/callback?state=correct&code=fixture"));
+        assert_eq!(receiver.try_recv().unwrap().unwrap().result.unwrap(), "fixture");
+        clear_pending_callback("correct");
     }
 }

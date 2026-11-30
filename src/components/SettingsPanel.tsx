@@ -17,18 +17,22 @@ import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type DownloadEvent } from "@tauri-apps/plugin-updater";
+import { version as packageVersion } from "../../package.json";
 import { useStore, type Theme } from "../store";
 import { api } from "../lib/api";
+import { modelQuotaOptions } from "../lib/modelQuota";
 import { formatText, getTexts, type Language } from "../i18n";
 import { UpdateModal } from "./Modal";
 
 const PROJECT_HOMEPAGE_URL = "https://github.com/git-l-1031/zcode-switcher";
 
 function Toggle({
+  label,
   on,
   onClick,
   disabled,
 }: {
+  label: string;
   on: boolean;
   onClick: () => void;
   disabled?: boolean;
@@ -36,6 +40,7 @@ function Toggle({
   return (
     <button
       role="switch"
+      aria-label={label}
       aria-checked={on}
       onClick={onClick}
       disabled={disabled}
@@ -149,8 +154,6 @@ function NoRestartSwitchRow({
       setOn(false);
       return;
     }
-    // 打开：先翻 toggle，再改快捷方式；改写失败也不回滚 toggle
-    setOn(true);
     setBusy(true);
     try {
       const res = await invoke<{ modified: number; already: number; total: number }>(
@@ -161,16 +164,15 @@ function NoRestartSwitchRow({
           IS_MACOS ? t.launcherEnhanceNoneFoundToastMac : t.launcherEnhanceNoneFoundToast,
           "warn"
         );
-      } else if (IS_MACOS) {
-        toast(t.launcherEnhanceEnabledToastMac, "success");
-      } else if (res.modified > 0) {
-        toast(
-          formatText(t.launcherEnhanceEnabledToast, {
-            modified: res.modified,
-            already: res.already,
-          }),
-          "success"
-        );
+      } else if (res.modified + res.already > 0) {
+        setOn(true);
+        if (IS_MACOS) {
+          toast(t.launcherEnhanceEnabledToastMac, "info");
+        } else if (res.modified > 0) {
+          toast(formatText(t.launcherEnhanceEnabledToast, res), "info");
+        }
+      } else {
+        toast(formatText(t.launcherEnhanceFailedToast, { error: status }), "warn");
       }
       await refresh();
     } catch (e) {
@@ -185,6 +187,7 @@ function NoRestartSwitchRow({
     setBusy(true);
     try {
       const restored = await invoke<number>("zcode_launcher_disable");
+      setOn(false);
       toast(
         IS_MACOS
           ? t.launcherEnhanceDisabledToastMac
@@ -202,7 +205,7 @@ function NoRestartSwitchRow({
   return (
     <Row icon={<Zap size={15} />} title={t.noRestartTitle} desc={desc}>
       <div className="flex flex-col items-end gap-1.5">
-        <Toggle on={on} onClick={handleToggle} disabled={busy} />
+        <Toggle label={t.noRestartTitle} on={on} onClick={handleToggle} disabled={busy} />
         {enabled > 0 && (
           <button
             onClick={handleRestore}
@@ -353,20 +356,11 @@ export default function SettingsPanel() {
   const [thresholdDraft, setThresholdDraft] = useState(String(autoSwitchThresholdWan));
   useEffect(() => setModelDraft(autoSwitchModel), [autoSwitchModel]);
   useEffect(() => setThresholdDraft(String(autoSwitchThresholdWan)), [autoSwitchThresholdWan]);
-  const modelOptions = useMemo(() => {
-    const models = new Map<string, string>();
-    for (const name of [autoSwitchModel, ...Object.values(quotas).flatMap(
-      (quota) => quota.balances.map((item) => item.show_name)
-    )]) {
-      const value = name.trim();
-      if (value) models.set(value.toLowerCase(), value);
-    }
-    return [...models.values()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  }, [autoSwitchModel, quotas]);
+  const modelOptions = useMemo(() => modelQuotaOptions(autoSwitchModel, quotas), [autoSwitchModel, quotas]);
 
   const setUpdateAvailable = useStore((s) => s.setUpdateAvailable);
 
-  const [version, setVersion] = useState("v 1.1.12");
+  const [version, setVersion] = useState(`v ${packageVersion}`);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateModal, setUpdateModal] = useState<
     | {
@@ -497,6 +491,7 @@ export default function SettingsPanel() {
         }
       >
         <Toggle
+          label={t.floatingWindowTitle}
           on={floatingWindowMode}
           onClick={() => setFloatingWindowMode(!floatingWindowMode)}
           disabled={!tryNoRestartSwitch}
@@ -513,6 +508,7 @@ export default function SettingsPanel() {
         }
       >
         <Toggle
+          label={t.autoRestartTitle}
           on={autoRestart}
           onClick={() => setAutoRestart(!autoRestart)}
           disabled={tryNoRestartSwitch}
@@ -527,6 +523,7 @@ export default function SettingsPanel() {
         desc={t.glmAutoDesc}
       >
         <Toggle
+          label={t.glmAutoTitle}
           on={autoSwitchEnabled}
           onClick={() => setAutoSwitchEnabled(!autoSwitchEnabled)}
         />
@@ -586,6 +583,7 @@ export default function SettingsPanel() {
         desc={autoSwitchEnabled ? t.activeRefreshDescAuto : t.activeRefreshDesc}
       >
         <select
+          aria-label={t.activeRefreshTitle}
           value={activeQuotaRefreshIntervalMinutes}
           onChange={(e) =>
             setActiveQuotaRefreshIntervalMinutes(Number(e.currentTarget.value))
@@ -609,6 +607,7 @@ export default function SettingsPanel() {
         <div className="flex items-center gap-2">
           <input
             type="number"
+            aria-label={t.timedRefreshTitle}
             min={0}
             max={1440}
             step={1}

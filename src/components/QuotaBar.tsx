@@ -26,7 +26,7 @@ function colorFor(remainingPct: number): string {
 export function QuotaBar({ item, compact = false }: Props) {
   const total = item.total_units || 0;
   const used = item.used_units || 0;
-  const remaining = item.remaining_units || Math.max(0, total - used);
+  const remaining = Number.isFinite(item.remaining_units) ? item.remaining_units : Math.max(0, total - used);
   const remainingPct =
     total > 0 ? Math.min(100, Math.max(0, (remaining / total) * 100)) : 0;
   const color = colorFor(remainingPct);

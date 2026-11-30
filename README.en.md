@@ -27,7 +27,9 @@
 
 ## Overview
 
-ZCode Switcher saves and manages multiple ZCode accounts locally. It supports quota display, seamless account switching without restarting ZCode, and GLM-5.2 low-quota auto switching.
+ZCode Switcher manages supported ZCode account profiles locally, displays quota, and can switch accounts by model quota. GLM-5.4 is the default when no model has been selected.
+
+Windows supports ZCode 4.0 sign-in credentials encrypted with the system credential store, including the newer domestic login provider. Encryption keys are read locally. Use ZCode itself to manage an account if an unsupported-format warning appears.
 
 All account profiles are stored on your own computer and are not uploaded to any third-party server.
 
@@ -37,10 +39,10 @@ All account profiles are stored on your own computer and are not uploaded to any
 | --- | --- |
 | Local account management | Save, rename, delete, and batch-delete multiple accounts |
 | JSON import/export | Back up and migrate account profiles |
-| Seamless switching | Switch accounts without restarting ZCode; config changes take effect immediately |
+| Attempt switching without restart | Write supported account configuration; check in ZCode to confirm it has taken effect |
 | Quota display | Show quota, subscription status, and refresh results |
-| GLM-5.2 auto switching | Automatically switch to an account with more remaining quota when the current quota is below the threshold |
-| Capsule floating window | Show GLM-5.2 account pool stats and support resizing |
+| Model-based auto switching | When the selected model's quota falls below the threshold, switch to an account with more quota for that model |
+| Capsule floating window | Show account pool stats for the selected model and support resizing |
 | Scheduled refresh | Refresh quota by minute and keep the latest quota data after closing the app |
 | Multi-language UI | Supports Chinese, English, and Russian |
 | In-app updates | Check for new versions, view release notes, download, and install updates in the app |
@@ -58,10 +60,10 @@ The macOS build is not yet notarized with an Apple Developer ID. On first launch
 
 1. Log in to one account in ZCode as usual.
 2. Open ZCode Switcher and click "Save current account" to save the current login state to the local account vault.
-3. To add more accounts, switch accounts in ZCode first, use OAuth login in the tool, or import a JSON / ZIP backup file.
+3. To add more accounts, sign in and save them from a supported ZCode version or import compatible JSON / ZIP backups.
 4. Saved accounts will show nickname, subscription expiration date, quota progress bars, and refresh status in the list.
-5. After enabling seamless switching, click the switch button on an account card to switch accounts. The switch does not require restarting ZCode, and the account config takes effect immediately.
-6. If you use GLM-5.2, enable low-quota auto switching. When the current account quota is below the threshold, the app automatically switches to an account with more remaining quota.
+5. Click an account's switch button to write its configuration. Check the active account in ZCode and restart if needed.
+6. To use low-quota auto switching, select GLM-5.4, GLM-5.3, GLM-5.3-Flash, or another model reported by your plan. A matching quota entry is required.
 7. If you want account pool status to stay visible, enable capsule floating mode and place the quota stats in a desktop corner.
 
 ## Screenshots
@@ -80,7 +82,7 @@ The macOS build is not yet notarized with an Apple Developer ID. On first launch
 
 ### Seamless Switching
 
-No ZCode restart is required. Account config takes effect immediately after switching.
+The app can attempt to apply legacy account configuration without a restart. Check the active account in ZCode to confirm.
 
 <p align="center">
   <img src="docs/images/no-restart-switch.png" alt="Seamless Switching" width="260" />

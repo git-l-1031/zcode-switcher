@@ -1,10 +1,11 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, Check, FileDown, Info, KeyRound, Megaphone, Server, Trash2, X } from "lucide-react";
 import { api, type ApiFormat, type ProfileView, type QuotaInfo } from "../lib/api";
 import { formatText, getTexts, type Language } from "../i18n";
 import { resolveNoticeText, type NoticeItem, type NoticeKind, type NoticeLevel } from "../lib/notices";
+import DialogSurface from "./DialogSurface";
 
 /** 文本输入对话框（用于保存账号 / 重命名）。 */
 export function NameModal({
@@ -27,21 +28,13 @@ export function NameModal({
   const [value, setValue] = useState(initial);
   const t = getTexts(language);
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
   const submit = () => {
     if (!value.trim()) return;
     onSubmit(value.trim());
   };
 
   return (
-    <Backdrop onClose={onClose}>
+    <Backdrop label={title} onClose={onClose}>
       <div
         className="modal-in w-[400px] rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -49,7 +42,8 @@ export function NameModal({
         <h2 className="text-lg font-bold text-text-primary">{title}</h2>
         <p className="mt-1 text-xs text-text-secondary">{prompt}</p>
         <input
-          autoFocus
+          data-dialog-focus
+          aria-label={title}
           value={value}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && submit()}
@@ -93,16 +87,8 @@ export function ConfirmModal({
   language: Language;
 }) {
   const t = getTexts(language);
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
   return (
-    <Backdrop onClose={onClose}>
+    <Backdrop label={title} onClose={onClose}>
       <div
         className="modal-in w-[420px] rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -151,14 +137,6 @@ export function BatchExportModal({
   );
   const t = getTexts(language);
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
   const toggle = (id: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -174,7 +152,7 @@ export function BatchExportModal({
   };
 
   return (
-    <Backdrop onClose={onClose}>
+    <Backdrop label={t.batchExportTitle} onClose={onClose}>
       <div
         className="modal-in flex max-h-[80vh] w-[440px] flex-col rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -324,14 +302,6 @@ export function BatchDeleteModal({
     .map((p) => p.id);
   const [selected, setSelected] = useState<Set<string>>(() => new Set(cleanableIds));
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
   const toggle = (profile: ProfileView) => {
     if (profile.active) return;
     setSelected((prev) => {
@@ -349,7 +319,7 @@ export function BatchDeleteModal({
   };
 
   return (
-    <Backdrop onClose={onClose}>
+    <Backdrop label={t.batchDeleteTitle} onClose={onClose}>
       <div
         className="modal-in flex max-h-[82vh] w-[460px] flex-col rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -490,17 +460,8 @@ export function UpdateModal({
   language: Language;
 }) {
   const t = getTexts(language);
-  useEffect(() => {
-    if (downloading) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose, downloading]);
-
   return (
-    <Backdrop onClose={downloading ? () => {} : onClose}>
+    <Backdrop label={title} onClose={downloading ? undefined : onClose}>
       <div
         className="modal-in w-[440px] rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -570,16 +531,8 @@ export function NoticeModal({
   const temporaryCount = notices.filter((notice) => notice.kind === "temporary").length;
   const visibleNotices = notices.filter((notice) => notice.kind === tab);
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
   return (
-    <Backdrop onClose={onClose}>
+    <Backdrop label={t.noticeTitle} onClose={onClose}>
       <div
         className="modal-in flex max-h-[82vh] w-[500px] flex-col rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -1075,18 +1028,22 @@ function NoticeLevelBadge({
 
 function Backdrop({
   children,
+  label,
   onClose,
 }: {
   children: React.ReactNode;
-  onClose: () => void;
+  label: string;
+  onClose?: () => void;
 }) {
   return (
-    <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/60"
-      onClick={onClose}
+    <DialogSurface
+      label={label}
+      onDismiss={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4"
+      onClick={(event) => { if (event.target === event.currentTarget) onClose?.(); }}
     >
       {children}
-    </div>
+    </DialogSurface>
   );
 }
 
@@ -1097,6 +1054,7 @@ function Backdrop({
 export function ImportChoiceModal({
   language,
   showProvider = true,
+  oauthAvailable = false,
   onPickFile,
   onPickOAuth,
   onPickProvider,
@@ -1104,22 +1062,15 @@ export function ImportChoiceModal({
 }: {
   language: Language;
   showProvider?: boolean;
+  oauthAvailable?: boolean;
   onPickFile: () => void;
   onPickOAuth: () => void;
   onPickProvider: () => void;
   onClose: () => void;
 }) {
   const t = getTexts(language);
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
   return (
-    <Backdrop onClose={onClose}>
+    <Backdrop label={t.importChoiceTitle} onClose={onClose}>
       <div
         className="modal-in w-[480px] rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
@@ -1143,14 +1094,15 @@ export function ImportChoiceModal({
 
           <button
             onClick={onPickOAuth}
-            className="focus-ring group flex flex-col items-start gap-2 rounded-xl border-2 border-base-border bg-base-card p-4 text-left transition hover:border-accent hover:bg-accent-soft active:scale-[0.98]"
+            disabled={!oauthAvailable}
+            className="focus-ring group flex flex-col items-start gap-2 rounded-xl border-2 border-base-border bg-base-card p-4 text-left transition enabled:hover:border-accent enabled:hover:bg-accent-soft enabled:active:scale-[0.98] disabled:cursor-not-allowed"
           >
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-base-cardhover text-text-secondary group-hover:bg-accent group-hover:text-white transition">
               <KeyRound size={18} />
             </div>
             <div className="text-sm font-bold text-text-primary">{t.importChoiceOAuth}</div>
             <div className="text-xs leading-relaxed text-text-muted">
-              {t.importChoiceOAuthDesc}
+              {oauthAvailable ? t.importChoiceOAuthDesc : t.importChoiceOAuthUnavailable}
             </div>
           </button>
 
@@ -1206,14 +1158,6 @@ export function ProviderEditorModal({
   const [modelsText, setModelsText] = useState("");
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
   const submit = () => {
     const models = modelsText
       .split(/[\n,]/)
@@ -1238,7 +1182,7 @@ export function ProviderEditorModal({
   };
 
   return (
-    <Backdrop onClose={onClose}>
+    <Backdrop label={t.providerAddTitle} onClose={onClose}>
       <div
         className="modal-in w-[540px] rounded-2xl border border-base-border bg-base-bg p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}

@@ -4,7 +4,6 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::{fs, path::PathBuf, time::SystemTime};
 
 use crate::crypto;
 
@@ -69,22 +68,24 @@ struct BillingBalanceData {
     balances: Vec<Value>,
 }
 
-/// 用某份 credentials.json（JSON 文本）查询其额度。
-pub async fn fetch_quota(creds_text: &str) -> Result<QuotaInfo, String> {
+fn quota_token(creds_text: &str) -> Result<String, String> {
     let creds: Value =
         serde_json::from_str(creds_text).map_err(|e| format!("解析 credentials 失败：{}", e))?;
-    let token =
-        crypto::extract_jwt_token(&creds).ok_or_else(|| "无法解出 zcodejwttoken".to_string())?;
+    crypto::ensure_supported_credentials(&creds)?;
+    crypto::extract_jwt_token(&creds)
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| "无法解出 zcodejwttoken".to_string())
+}
 
+/// 用某份受支持的凭据查询其额度。不使用未标记账号归属的 ZCode 日志。
+pub async fn fetch_quota(creds_text: &str) -> Result<QuotaInfo, String> {
+    let token = quota_token(creds_text)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP 客户端创建失败：{}", e))?;
 
-    let balance = match fetch_billing_balance(&client, &token).await {
-        Ok(balance) => balance,
-        Err(e) => latest_logged_balance_for_current_token(&token).ok_or(e)?,
-    };
+    let balance = fetch_billing_balance(&client, &token).await?;
     let (plan_name, plan_description, plan_status, plan_ends_at) = pick_best_plan(balance.plans);
     let balances: Vec<BalanceItem> = balance
         .balances
@@ -139,79 +140,13 @@ fn parse_balance_item(value: Value) -> Option<BalanceItem> {
             .or_else(|| string_field(&value, "entitlement_id"))
             .unwrap_or_else(|| "额度".into());
     }
-    if number_field(&value, "remaining_units").is_none() {
-        item.remaining_units = number_field(&value, "available_units")
-            .unwrap_or_else(|| (item.total_units - item.used_units).max(0.0));
-    }
+    item.remaining_units = number_field(&value, "remaining_units")
+        .or_else(|| number_field(&value, "available_units"))
+        .or_else(|| Some((number_field(&value, "total_units")? - number_field(&value, "used_units")?).max(0.0)))?;
     if item.period.is_none() {
         item.period = string_field(&value, "period");
     }
     Some(item)
-}
-
-fn latest_logged_balance_for_current_token(token: &str) -> Option<BillingBalanceData> {
-    if !current_credentials_match(token) {
-        return None;
-    }
-    latest_logged_billing_balance()
-}
-
-fn current_credentials_match(token: &str) -> bool {
-    let Some(home) = dirs::home_dir() else {
-        return false;
-    };
-    let path = home.join(".zcode").join("v2").join("credentials.json");
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(creds) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    crypto::extract_jwt_token(&creds).as_deref() == Some(token)
-}
-
-fn newest_log_files() -> Option<Vec<PathBuf>> {
-    let logs_dir = dirs::home_dir()?.join(".zcode").join("v2").join("logs");
-    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(logs_dir)
-        .ok()?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("log") {
-                return None;
-            }
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            Some((modified, path))
-        })
-        .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    Some(files.into_iter().map(|(_, path)| path).take(5).collect())
-}
-
-fn latest_logged_billing_balance() -> Option<BillingBalanceData> {
-    for path in newest_log_files()? {
-        let text = fs::read_to_string(path).ok()?;
-        for line in text.lines().rev() {
-            if let Some(data) = parse_logged_balance_line(line) {
-                return Some(data);
-            }
-        }
-    }
-    None
-}
-
-fn parse_logged_balance_line(line: &str) -> Option<BillingBalanceData> {
-    if !line.contains("billing/balance 请求完成") {
-        return None;
-    }
-    let (_, json_part) = line.split_once("请求完成 ")?;
-    let value: Value = serde_json::from_str(json_part.trim()).ok()?;
-    let env: ApiEnvelope<BillingBalanceData> =
-        serde_json::from_value(value.get("payload")?.clone()).ok()?;
-    if env.code != 0 {
-        return None;
-    }
-    env.data.filter(|data| !data.balances.is_empty())
 }
 
 /// 发起 GET 请求。最多 2 次尝试：
@@ -301,9 +236,9 @@ async fn fetch_billing_balance(
         };
         let env: ApiEnvelope<BillingBalanceData> =
             resp.json().await.map_err(|e| format!("解析失败：{}", e))?;
-        match env.data {
-            Some(data) => return Ok(data),
-            None => last_error = Some(format!("{} 返回 code={}", label, env.code)),
+        match (env.code, env.data) {
+            (0, Some(data)) => return Ok(data),
+            (code, _) => last_error = Some(format!("{} 返回 code={}", label, code)),
         }
     }
 
@@ -416,10 +351,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_logged_balance_payload() {
-        let line = r#"[2026-07-07 08:52:01.399] [info] [usage-stats] billing/balance 请求完成 {"balanceCount":2,"payload":{"code":0,"msg":"","data":{"plans":[{"name":"ZCode Start Plan","priority":100,"status":"active"}],"balances":[{"show_name":"GLM-5.2","total_units":3000000,"used_units":0,"remaining_units":3000000},{"show_name":"GLM-5-Turbo","total_units":2000000,"used_units":0,"remaining_units":2000000}]}}}"#;
-        let data = parse_logged_balance_line(line).unwrap();
-        assert_eq!(data.plans.len(), 1);
-        assert_eq!(data.balances.len(), 2);
+    fn protected_token_is_rejected_before_making_any_http_request() {
+        let data = json!({ "zcodejwttoken": "enc:v2:fixture" });
+        assert_eq!(quota_token(&data.to_string()).unwrap_err(), crypto::UNSUPPORTED_CREDENTIAL_FORMAT);
+    }
+
+    #[test]
+    fn missing_numeric_data_is_not_a_zero_balance() {
+        assert!(parse_balance_item(json!({ "show_name": "GLM-5.4" })).is_none());
+        assert_eq!(parse_balance_item(json!({ "show_name": "GLM-5.4", "remaining_units": 0 })).unwrap().remaining_units, 0.0);
     }
 }

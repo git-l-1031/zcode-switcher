@@ -1,5 +1,26 @@
 import type { BalanceItem, ProfileView, QuotaInfo } from "./api";
 
+// https://zcode.z.ai/cn/docs/qa#glm-54
+export const DEFAULT_AUTO_SWITCH_MODEL = "GLM-5.4";
+const MODEL_SUGGESTIONS = [DEFAULT_AUTO_SWITCH_MODEL, "GLM-5.3", "GLM-5.3-Flash"];
+
+function quotaNameKey(name: string): string {
+  const key = name.trim().toLowerCase();
+  // Normalize spelling only; Flash, Turbo and different generations have distinct quotas.
+  return /^glm[\s-]*\d/.test(key) ? key.replace(/^glm[\s-]*/, "glm-") : key;
+}
+
+export function modelQuotaOptions(model: string, quotas: Record<string, QuotaInfo>): string[] {
+  const names = new Map<string, string>();
+  for (const name of [...MODEL_SUGGESTIONS, model, ...Object.values(quotas).flatMap(
+    (quota) => quota.error ? [] : quota.balances.map((item) => item.show_name)
+  )]) {
+    const key = quotaNameKey(name);
+    if (key && !names.has(key)) names.set(key, name.trim());
+  }
+  return [...names.values()];
+}
+
 export interface ModelPoolStats {
   totalAccounts: number;
   usedAccounts: number;
@@ -9,9 +30,9 @@ export interface ModelPoolStats {
 }
 
 export function findModelBalance(quota: QuotaInfo | undefined, model: string): BalanceItem | undefined {
-  const key = model.trim().toLowerCase();
+  const key = quotaNameKey(model);
   if (!key || quota?.error) return undefined;
-  return quota?.balances?.find((b) => b.show_name.trim().toLowerCase() === key);
+  return quota?.balances?.find((b) => quotaNameKey(b.show_name) === key);
 }
 
 export function modelRemaining(quota: QuotaInfo | undefined, model: string): number | null {

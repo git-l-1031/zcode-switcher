@@ -24,6 +24,7 @@ import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import { LANGUAGES, formatText, getTexts } from "./i18n";
 import zcodeLogo from "./assets/zcode-logo.png";
 import AccountCard from "./components/AccountCard";
+import DialogSurface from "./components/DialogSurface";
 import EmptyState from "./components/EmptyState";
 import ToastStack from "./components/Toast";
 import {
@@ -44,6 +45,7 @@ import FloatingCapsule, {
   FLOATING_RESIZER_EXTRA_H,
 } from "./components/FloatingCapsule";
 import { sortProfiles } from "./lib/sortProfiles";
+import { useQuotaRefresh } from "./lib/useQuotaRefresh";
 import {
   loadNotices,
   markNoticeIdsSeen,
@@ -74,6 +76,8 @@ type StartupIssue =
 
 const NORMAL_WINDOW_WIDTH = 960;
 const NORMAL_WINDOW_HEIGHT = 780;
+const NORMAL_MIN_SIZE = new LogicalSize(760, 560);
+const ZCODE_USAGE_GUIDE = "https://zcode.z.ai/cn/docs/usage-stats";
 // 临时下线：API Key 导入供应商与本地 API 服务是两套不相关的能力，
 // 重新开启时需要拆开入口和数据流，不能再把 API Key 上游挂到本地反代里。
 const LOCAL_API_FEATURE_ENABLED = false;
@@ -142,6 +146,7 @@ export default function App() {
   const tryNoRestartSwitch = useStore((s) => s.tryNoRestartSwitch);
 
   const [status, setStatus] = useState<CurrentStatus | null>(null);
+  const [oauthAvailable, setOauthAvailable] = useState(false);
   const [startupIssue, setStartupIssue] = useState<StartupIssue>({ kind: "none" });
   const [dialog, setDialog] = useState<DialogState>({ kind: "none" });
   const [showSettings, setShowSettings] = useState(false);
@@ -157,17 +162,13 @@ export default function App() {
     initialTab: NoticeKind;
   }>({ open: false, initialTab: "system" });
   const wasFloatingWindowMode = useRef(floatingWindowMode);
+  const windowUpdates = useRef(Promise.resolve());
   const activeProfile = profiles.find((p) => p.active);
-  const batchQuotaRefreshDueAt = useRef(0);
-  const activeQuotaRefreshDueAt = useRef(0);
+  const captureBusyRef = useRef(false);
   const oauthBusyRef = useRef(false);
   const sortedProfiles = useMemo(
     () => sortProfiles(profiles, quotas, accountSortMode),
     [profiles, quotas, accountSortMode]
-  );
-  const sortedProfileIds = useMemo(
-    () => sortedProfiles.map((profile) => profile.id),
-    [sortedProfiles]
   );
   const unreadNoticeCount = useMemo(
     () => notices.filter((notice) => !seenNoticeIds.has(notice.id)).length,
@@ -204,16 +205,6 @@ export default function App() {
     refresh(true).catch((e) => {
       setStartupIssue({ kind: "local", error: String(e) });
     });
-    api
-      .currentStatus()
-      .then((s) => {
-        setStatus(s);
-        setStartupIssue((prev) => (prev.kind === "local" ? { kind: "none" } : prev));
-      })
-      .catch((e) => {
-        setStartupIssue({ kind: "local", error: String(e) });
-      });
-
     const handleOnline = () => setStartupIssue({ kind: "none" });
     const handleOffline = () => setStartupIssue({ kind: "offline" });
     window.addEventListener("online", handleOnline);
@@ -223,6 +214,14 @@ export default function App() {
       window.removeEventListener("offline", handleOffline);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.oauthAvailable().then((available) => {
+      if (!cancelled) setOauthAvailable(available);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     if (!LOCAL_API_FEATURE_ENABLED) return;
@@ -268,80 +267,22 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    if (quotaRefreshIntervalMinutes <= 0) {
-      batchQuotaRefreshDueAt.current = 0;
-      return;
-    }
-    // 依赖 scheduledRefreshSeq：手动批量刷新会 ++ 它，触发 effect 重启 → 倒计时归零。
-    const intervalMs = quotaRefreshIntervalMinutes * 60 * 1000;
-    batchQuotaRefreshDueAt.current = Date.now() + intervalMs;
-    const timer = window.setInterval(() => {
-      scheduledRefreshAllQuota(sortedProfileIds);
-      batchQuotaRefreshDueAt.current = Date.now() + intervalMs;
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [quotaRefreshIntervalMinutes, scheduledRefreshAllQuota, scheduledRefreshSeq, sortedProfileIds]);
-
-  useEffect(() => {
-    if (!activeProfile) return;
-    const intervalMs = autoSwitchEnabled
-      ? 20 * 1000
-      : activeQuotaRefreshIntervalMinutes * 60 * 1000;
-    activeQuotaRefreshDueAt.current = Date.now() + intervalMs;
-    const timer = window.setInterval(() => {
-      refreshActiveQuotaForAutoSwitch();
-      activeQuotaRefreshDueAt.current = Date.now() + intervalMs;
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [
-    activeProfile,
-    activeQuotaRefreshIntervalMinutes,
-    autoSwitchEnabled,
-    refreshActiveQuotaForAutoSwitch,
-  ]);
-
-  useEffect(() => {
-    const refreshIfOverdue = () => {
-      if (document.visibilityState === "hidden") return;
-      const now = Date.now();
-      const batchIntervalMs = quotaRefreshIntervalMinutes * 60 * 1000;
-      let didBatchRefresh = false;
-      if (
-        quotaRefreshIntervalMinutes > 0 &&
-        batchQuotaRefreshDueAt.current > 0 &&
-        now >= batchQuotaRefreshDueAt.current
-      ) {
-        scheduledRefreshAllQuota(sortedProfileIds);
-        batchQuotaRefreshDueAt.current = now + batchIntervalMs;
-        didBatchRefresh = true;
-      }
-      if (!activeProfile || didBatchRefresh || now < activeQuotaRefreshDueAt.current) return;
-      refreshActiveQuotaForAutoSwitch();
-      const intervalMs = autoSwitchEnabled
-        ? 20 * 1000
-        : activeQuotaRefreshIntervalMinutes * 60 * 1000;
-      activeQuotaRefreshDueAt.current = now + intervalMs;
-    };
-    window.addEventListener("focus", refreshIfOverdue);
-    document.addEventListener("visibilitychange", refreshIfOverdue);
-    return () => {
-      window.removeEventListener("focus", refreshIfOverdue);
-      document.removeEventListener("visibilitychange", refreshIfOverdue);
-    };
-  }, [
-    activeProfile,
-    activeQuotaRefreshIntervalMinutes,
-    autoSwitchEnabled,
-    quotaRefreshIntervalMinutes,
+  // Refresh order is read from the store when a batch starts; quota updates never reset its deadline.
+  useQuotaRefresh(
+    quotaRefreshIntervalMinutes * 60_000,
     scheduledRefreshAllQuota,
-    sortedProfileIds,
+    scheduledRefreshSeq,
+  );
+  useQuotaRefresh(
+    activeProfile ? (autoSwitchEnabled ? 20_000 : activeQuotaRefreshIntervalMinutes * 60_000) : 0,
     refreshActiveQuotaForAutoSwitch,
-  ]);
+    activeProfile?.id ?? "",
+  );
 
   // 模式/主题变化（罕见）：重新配置窗口装饰、置顶、背景等。
   // 不放 scale 在依赖里，避免拖滑块时反复 setDecorations/setShadow 引起窗口重绘抖动。
   useEffect(() => {
+    let cancelled = false;
     const win = getCurrentWindow();
     const normalBg = theme === "dark" ? "#111317" : "#f6f7f9";
     const domBg = floatingWindowMode ? "transparent" : normalBg;
@@ -350,6 +291,8 @@ export default function App() {
     document.body.style.backgroundColor = domBg;
     document.getElementById("root")?.style.setProperty("background-color", domBg);
     const apply = async () => {
+      if (cancelled) return;
+      await win.setMinSize(floatingWindowMode ? null : NORMAL_MIN_SIZE);
       await win.setAlwaysOnTop(floatingWindowMode);
       await win.setResizable(!floatingWindowMode);
       await win.setDecorations(!floatingWindowMode);
@@ -361,7 +304,8 @@ export default function App() {
       }
       wasFloatingWindowMode.current = floatingWindowMode;
     };
-    apply().catch(() => {});
+    windowUpdates.current = windowUpdates.current.then(apply).catch(() => {});
+    return () => { cancelled = true; };
   }, [floatingWindowMode, theme]);
 
   // 尺寸变化（拖滑块时高频触发）：用 rAF 合并连续变更，
@@ -369,15 +313,18 @@ export default function App() {
   // 注意：调节面板高度不参与 scale —— 它在缩放容器外，固定 RESIZER_EXTRA_H 像素。
   useEffect(() => {
     if (!floatingWindowMode) return;
+    let cancelled = false;
     const win = getCurrentWindow();
     const floatW = Math.round(FLOATING_BASE_W * floatingWindowScale);
     const floatH =
       Math.round(FLOATING_BASE_H * floatingWindowScale) +
       (floatingResizerOpen ? FLOATING_RESIZER_EXTRA_H : 0);
     const raf = requestAnimationFrame(() => {
-      win.setSize(new LogicalSize(floatW, floatH)).catch(() => {});
+      windowUpdates.current = windowUpdates.current.then(async () => {
+        if (!cancelled) await win.setSize(new LogicalSize(floatW, floatH));
+      }).catch(() => {});
     });
-    return () => cancelAnimationFrame(raf);
+    return () => { cancelled = true; cancelAnimationFrame(raf); };
   }, [floatingWindowMode, floatingWindowScale, floatingResizerOpen]);
 
   useEffect(() => {
@@ -402,7 +349,15 @@ export default function App() {
 
   // 当 profiles 变化时刷新登录状态
   useEffect(() => {
-    api.currentStatus().then(setStatus).catch(() => {});
+    let cancelled = false;
+    api.currentStatus().then((current) => {
+      if (cancelled) return;
+      setStatus(current);
+      setStartupIssue((prev) => prev.kind === "local" ? { kind: "none" } : prev);
+    }).catch((error) => {
+      if (!cancelled) setStartupIssue({ kind: "local", error: String(error) });
+    });
+    return () => { cancelled = true; };
   }, [profiles]);
 
   const captureDefaultName =
@@ -421,21 +376,36 @@ export default function App() {
       : startupIssue.kind === "local"
       ? formatText(t.localIssue, { error: startupIssue.error })
       : "";
+  const protectedCredentials = status?.credential_state === "unsupported_format";
+
+  const statusBanner = protectedCredentials ? t.unsupportedCredentials : startupIssueText;
 
   // ---- 动作 ----
-  const handleCapture = () => {
-    if (!status?.logged_in) {
-      toast(t.noCredentials, "error");
-      return;
+  const handleCapture = async () => {
+    if (captureBusyRef.current) return;
+    captureBusyRef.current = true;
+    try {
+      const current = await api.currentStatus();
+      setStatus(current);
+      if (!current.logged_in) {
+        const message = current.credential_state === "unsupported_format" ? t.unsupportedCredentials
+          : current.credential_state === "unrecognized" ? t.unrecognizedCredentials : t.noCredentials;
+        toast(message, "error");
+        return;
+      }
+      setDialog({ kind: "capture", targetId: current.active_profile_id ?? undefined, targetName: current.active_profile_name ?? undefined });
+    } catch (error) {
+      toast(formatText(t.localIssue, { error: String(error) }), "error");
+    } finally {
+      captureBusyRef.current = false;
     }
-    if (activeProfile) {
-      toast(formatText(t.currentProfileExists, { name: activeProfile.name }), "warn");
-      return;
-    }
-    setDialog({ kind: "capture" });
   };
 
   const handleSwitch = (id: string) => {
+    if (protectedCredentials) {
+      toast(t.unsupportedCredentials, "warn");
+      return;
+    }
     const p = profiles.find((x) => x.id === id);
     if (!p) return;
     setDialog({ kind: "switch", targetId: id, targetName: p.name });
@@ -490,12 +460,12 @@ export default function App() {
   };
 
   /**
-   * OAuth 添加账号: 后端先登记 zcode://oauth/callback 回调，再打开 Z.ai 授权页。
+   * OAuth 添加账号: 使用 Switcher 独立的回调地址。
    * 浏览器授权完成后，系统协议唤回当前应用，后端拿 code 交换 token 并导入成本地 profile。
    */
   const handleOAuthAdd = async () => {
+    if (!oauthAvailable || oauthBusyRef.current) return;
     try {
-      if (oauthBusyRef.current) return;
       oauthBusyRef.current = true;
 
       // 先登记回调流程，再确认系统浏览器确实接受了授权地址。
@@ -717,10 +687,20 @@ export default function App() {
       </header>
 
       {/* ===== Toolbar ===== */}
-      {startupIssueText && (
-        <div className="mx-7 mt-4 flex items-start gap-2 rounded-lg border border-warn/35 bg-warn/10 px-3 py-2 text-xs font-medium text-warn">
+      {statusBanner && (
+        <div role="status" className="mx-7 mt-4 flex items-start gap-2 rounded-lg border border-warn/35 bg-warn/10 px-3 py-2 text-xs font-medium text-warn">
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-          <span>{startupIssueText}</span>
+          <div>
+            {statusBanner}
+            {protectedCredentials && (
+              <button
+                onClick={() => openUrl(ZCODE_USAGE_GUIDE).catch((error) => toast(String(error), "error"))}
+                className="focus-ring ml-2 rounded underline underline-offset-2"
+              >
+                {t.officialUsageHelp}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -778,10 +758,10 @@ export default function App() {
           </button>
           <button
             onClick={handleCapture}
-            disabled={busy}
+            disabled={busy || protectedCredentials}
             title={t.saveCurrentAccount}
             aria-label={t.saveCurrentAccount}
-            className="focus-ring flex h-9 w-9 items-center justify-center rounded-lg border border-base-border bg-white text-accent shadow-sm transition hover:bg-white/90 active:scale-[0.96] disabled:opacity-50 disabled:active:scale-100"
+            className="focus-ring flex h-9 w-9 items-center justify-center rounded-lg border border-base-border bg-white text-accent shadow-sm transition enabled:hover:bg-white/90 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100"
           >
             <Save size={16} />
           </button>
@@ -841,7 +821,7 @@ export default function App() {
       <div className="flex-1 overflow-y-auto px-5 pb-3">
         {profiles.length === 0 ? (
           <div className="px-3">
-            <EmptyState language={language} />
+            <EmptyState language={language} protectedCredentials={protectedCredentials} />
           </div>
         ) : (
           <div
@@ -902,6 +882,7 @@ export default function App() {
                 profile={p}
                 index={i}
                 busy={busy}
+                switchDisabled={protectedCredentials}
                 viewMode={accountViewMode}
                 quota={quotas[p.id]}
                 quotaLoading={!!loadingQuota[p.id]}
@@ -921,20 +902,22 @@ export default function App() {
 
       {/* ===== Footer ===== */}
       <footer className="flex items-center justify-between px-7 pb-5 pt-1">
-        <p className="text-[11px] text-text-muted">
-          {tryNoRestartSwitch
-            ? t.footerNoRestart
-            : autoRestart
-            ? t.footerAutoRestart
-            : t.footerHint}
-        </p>
+        {!protectedCredentials && (
+          <p className="text-[11px] text-text-muted">
+            {tryNoRestartSwitch
+              ? t.footerNoRestart
+              : autoRestart
+              ? t.footerAutoRestart
+              : t.footerHint}
+          </p>
+        )}
         <button
           onClick={() =>
             api
               .openConfigDir()
               .catch((e) => toast(formatText(t.configOpenFailed, { error: String(e) }), "error"))
           }
-          className="focus-ring flex items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium text-accent transition hover:underline"
+          className="focus-ring ml-auto flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium text-accent transition hover:underline"
         >
           <FolderOpen size={12} /> {t.openConfigDir}
         </button>
@@ -943,10 +926,10 @@ export default function App() {
       {/* ===== Dialogs ===== */}
       {dialog.kind === "capture" && (
         <NameModal
-          title={t.captureTitle}
-          prompt={t.capturePrompt}
-          initial={activeProfile?.name ?? captureDefaultName}
-          confirmText={t.save}
+          title={dialog.targetId ? t.recaptureTitle : t.captureTitle}
+          prompt={dialog.targetId ? t.recapturePrompt : t.capturePrompt}
+          initial={dialog.targetName ?? captureDefaultName}
+          confirmText={dialog.targetId ? t.recaptureConfirm : t.save}
           language={language}
           onSubmit={async (name) => {
             closeDialog();
@@ -1025,6 +1008,7 @@ export default function App() {
         <ImportChoiceModal
           language={language}
           showProvider={LOCAL_API_FEATURE_ENABLED}
+          oauthAvailable={oauthAvailable}
           onPickFile={() => {
             closeDialog();
             handleImportFromFile();
@@ -1064,7 +1048,7 @@ export default function App() {
             className="fade-in fixed inset-0 z-30 bg-black/50"
             onClick={() => setShowSettings(false)}
           />
-          <div className="slide-in-right fixed right-0 top-0 z-40 flex h-full w-[360px] flex-col border-l border-base-border bg-base-bg shadow-2xl">
+          <DialogSurface label={t.settingsTitle} onDismiss={() => setShowSettings(false)} className="slide-in-right fixed right-0 top-0 z-40 flex h-full w-full max-w-[360px] flex-col border-l border-base-border bg-base-bg shadow-2xl">
             <div className="flex items-center justify-between border-b border-base-border px-5 py-4">
               <h2 className="text-base font-bold text-text-primary">{t.settingsTitle}</h2>
               <button
@@ -1078,7 +1062,7 @@ export default function App() {
             <div className="flex-1 overflow-y-auto">
               <SettingsPanel />
             </div>
-          </div>
+          </DialogSurface>
         </>
       )}
     </div>

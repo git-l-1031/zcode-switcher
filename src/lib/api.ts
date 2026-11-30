@@ -17,11 +17,23 @@ export interface ProfileView {
 
 export interface CurrentStatus {
   logged_in: boolean;
+  credential_state: "missing" | "ready" | "unsupported_format" | "unrecognized";
   active_profile_id: string | null;
   active_profile_name: string | null;
   current_username: string;
   current_email: string;
   current_phone: string;
+}
+
+export interface SwitchResult {
+  id: string;
+  name: string;
+  activation: "local_only" | "restart_started" | "restart_failed";
+  restart_error: string | null;
+}
+
+export function isUnsupportedCredentialError(error: unknown): boolean {
+  return String(error).includes("UNSUPPORTED_ZCODE_CREDENTIAL_FORMAT");
 }
 
 /** 单个模型的用量条目。 */
@@ -55,7 +67,7 @@ export interface BatchImportReport {
   messages: string[];
 }
 
-/** OAuth 初始化响应:authorize_url 使用固定 zcode://oauth/callback, pollToken 保留兼容字段 */
+/** OAuth 初始化响应: authorize_url 使用 Switcher 自己的回调协议。 */
 export interface OAuthInit {
   flow_id: string;
   authorize_url: string;
@@ -114,7 +126,8 @@ export const api = {
       "capture_current",
       { name }
     ),
-  switchTo: (id: string) => cmd<{ id: string; name: string }>("switch_to", { id }),
+  switchTo: (id: string, tryNoRestart: boolean, restart: boolean) =>
+    cmd<SwitchResult>("switch_to", { id, tryNoRestart, restart }),
   renameProfile: (id: string, name: string) => cmd<boolean>("rename_profile", { id, name }),
   deleteProfile: (id: string) => cmd<boolean>("delete_profile", { id }),
   exportProfileToFile: (id: string, path: string) =>
@@ -139,7 +152,7 @@ export const api = {
   refreshZcodeAppServer: () =>
     cmd<RefreshZcodeAppServerReport>("refresh_zcode_app_server"),
   restartZcode: () => cmd<void>("restart_zcode"),
-  killZcodeForSwitch: () => cmd<void>("kill_zcode_for_switch"),
+  oauthAvailable: () => cmd<boolean>("oauth_available"),
   oauthInit: () => cmd<OAuthInit>("oauth_init"),
   oauthAcquireAndImport: (flowId: string, pollToken: string, deadlineSeconds?: number) =>
     cmd<{ id: string; name: string; email: string; phone: string; avatar: string }>(

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   api,
+  isUnsupportedCredentialError,
   type ApiFormat,
   type AccountPoolEntryView,
   type CustomProviderView,
@@ -9,8 +10,8 @@ import {
   type ProxyStatus,
   type QuotaInfo,
 } from "./lib/api";
-import { modelRemaining } from "./lib/modelQuota";
-import { primaryQuotaRemaining } from "./lib/quotaSort";
+import { DEFAULT_AUTO_SWITCH_MODEL, modelRemaining } from "./lib/modelQuota";
+import { sortProfiles } from "./lib/sortProfiles";
 import { getTexts, type Language } from "./i18n";
 
 export type ToastKind = "info" | "success" | "error" | "warn";
@@ -30,12 +31,12 @@ const AUTO_SWITCH_THRESHOLD_WAN_MIN = 0.01;
 const AUTO_SWITCH_THRESHOLD_WAN_MAX = Number.MAX_SAFE_INTEGER / 10_000;
 const AUTO_SWITCH_DEFAULT_THRESHOLD_WAN = 35;
 const AUTO_SWITCH_MODEL_KEY = "zcs:autoSwitchModel";
-const DEFAULT_AUTO_SWITCH_MODEL = "GLM-5.2";
 const DEFAULT_QUOTA_REFRESH_INTERVAL_MINUTES = 10;
 const DEFAULT_ACTIVE_QUOTA_REFRESH_INTERVAL_MINUTES = 1;
 const ACTIVE_QUOTA_REFRESH_INTERVAL_MINUTES_KEY = "zcs:activeQuotaRefreshIntervalMinutes";
 const DEFAULT_THEME: Theme = "light";
-const QUOTA_CACHE_KEY = "zcs:quotas";
+// Old entries could contain unattributed ZCode logs; never reuse them for auto switching.
+const QUOTA_CACHE_KEY = "zcs:quota-cache-v2";
 const DEFAULT_PROXY_PORT = 17860;
 const PROXY_PORT_KEY = "zcs:proxyPort";
 const PROXY_GATEWAY_KEY = "zcs:proxyGatewayKey";
@@ -94,11 +95,11 @@ interface AppState {
   deleteProfiles: (ids: string[]) => Promise<{ deleted: number; failed: number }>;
 
   refreshQuota: (id: string) => Promise<void>;
-  refreshAllQuota: (orderedIds?: string[]) => Promise<void>;
+  refreshAllQuota: () => Promise<void>;
   /** 只刷新还没有额度数据的账号 */
   refreshMissingQuota: () => Promise<void>;
   /** 定时触发的批量刷新 */
-  scheduledRefreshAllQuota: (orderedIds?: string[]) => Promise<void>;
+  scheduledRefreshAllQuota: () => Promise<void>;
   refreshActiveQuotaForAutoSwitch: () => Promise<void>;
   setAutoRefreshQuota: (v: boolean) => void;
   setQuotaRefreshIntervalMinutes: (v: number) => void;
@@ -147,36 +148,10 @@ let autoSwitching = false;
 let lastNoCandidateAt = 0;
 
 let refreshAllInFlight = false;
+const quotaRequests = new Map<string, { hash: string; promise: Promise<void> }>();
 
-function orderedProfilesForRefresh(
-  state: AppState,
-  orderedIds?: string[]
-): ProfileView[] {
-  if (orderedIds?.length) {
-    return orderedIds
-      .map((id) => state.profiles.find((profile) => profile.id === id))
-      .filter((profile): profile is ProfileView => !!profile);
-  }
-  const sorted = [...state.profiles];
-  sorted.sort((a, b) => {
-    if (a.active !== b.active) return a.active ? -1 : 1;
-    switch (state.accountSortMode) {
-      case "name-asc":
-        return a.name.localeCompare(b.name, undefined, { numeric: true });
-      case "name-desc":
-        return b.name.localeCompare(a.name, undefined, { numeric: true });
-      case "quota-desc":
-        return (primaryQuotaRemaining(state.quotas[b.id]) ?? -1) -
-          (primaryQuotaRemaining(state.quotas[a.id]) ?? -1);
-      case "quota-asc":
-        return (primaryQuotaRemaining(state.quotas[a.id]) ?? Number.MAX_SAFE_INTEGER) -
-          (primaryQuotaRemaining(state.quotas[b.id]) ?? Number.MAX_SAFE_INTEGER);
-      case "expiry-asc":
-        return (state.quotas[a.id]?.plan_ends_at ?? Number.MAX_SAFE_INTEGER) -
-          (state.quotas[b.id]?.plan_ends_at ?? Number.MAX_SAFE_INTEGER);
-    }
-  });
-  return sorted;
+function orderedProfilesForRefresh(state: AppState) {
+  return sortProfiles(state.profiles, state.quotas, state.accountSortMode);
 }
 
 function isQuotaInfo(value: unknown): value is QuotaInfo {
@@ -386,14 +361,6 @@ function loadProxyGatewayKey(): string {
   }
 }
 
-function hasDisplayableQuota(quota?: QuotaInfo): boolean {
-  return !!quota && !quota.error && ((quota.balances?.length ?? 0) > 0 || !!quota.plan_name);
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
 /** 把主题应用到 <html data-theme> 及窗口背景 */
 function applyTheme(theme: Theme) {
   const bg = theme === "dark" ? "#111317" : "#f6f7f9";
@@ -530,7 +497,16 @@ export const useStore = create<AppState>((set, get) => {
     set({ loading: true });
     try {
       const profiles = await api.listProfiles();
-      set({ profiles, loading: false });
+      set((state) => {
+        const previous = new Map(state.profiles.map((profile) => [profile.id, profile.cred_hash]));
+        const quotas = Object.fromEntries(profiles.flatMap(({ id, cred_hash }) => {
+          const cached = state.quotas[id];
+          return cached && (!previous.has(id) || previous.get(id) === cred_hash)
+            ? [[id, cached] as const] : [];
+        }));
+        if (Object.keys(quotas).length !== Object.keys(state.quotas).length) saveCachedQuotas(quotas);
+        return { profiles, loading: false, quotas };
+      });
       // skipQuota：只重载列表，由调用方按需刷新新号
       if (!skipQuota) {
         get().refreshAllQuota();
@@ -548,6 +524,7 @@ export const useStore = create<AppState>((set, get) => {
   },
 
   captureCurrent: async (name) => {
+    if (get().busy) return false;
     set({ busy: true });
     try {
       const p = await api.captureCurrent(name);
@@ -561,7 +538,8 @@ export const useStore = create<AppState>((set, get) => {
       return true;
     } catch (e) {
       get().toast(
-        getTexts(get().language).saveFailed.replace("{error}", String(e)),
+        isUnsupportedCredentialError(e) ? getTexts(get().language).unsupportedCredentials
+          : getTexts(get().language).saveFailed.replace("{error}", String(e)),
         "error"
       );
       return false;
@@ -571,47 +549,27 @@ export const useStore = create<AppState>((set, get) => {
   },
 
   switchTo: async (id) => {
+    if (get().busy) return false;
     set({ busy: true });
     try {
       const { autoRestart, tryNoRestartSwitch } = get();
-      // 自动重启路径：先关再写再启，避免写入期间被覆盖
-      if (!tryNoRestartSwitch && autoRestart) {
-        try {
-          await api.killZcodeForSwitch();
-        } catch {
-          /* ignore */
-        }
-      }
-      const r = await api.switchTo(id);
-      // 就地翻 active 标记，排序交给渲染层
-      set((s) => ({
-        profiles: s.profiles.map((p) => ({ ...p, active: p.id === r.id })),
-      }));
+      const r = await api.switchTo(id, tryNoRestartSwitch, autoRestart);
+      await get().refresh(true, true);
       const { toast } = get();
       const t = getTexts(get().language);
-      if (tryNoRestartSwitch) {
-        toast(t.switchNoRestartSuccess.replace("{name}", r.name), "success");
-      } else if (autoRestart) {
-        toast(t.switchingRestarting.replace("{name}", r.name), "info");
-        await get().restartZcode();
+      if (r.activation === "restart_started") {
+        toast(t.switchRestartStarted.replace("{name}", r.name), "info");
+      } else if (r.activation === "restart_failed") {
+        toast(t.switchRestartFailed.replace("{name}", r.name).replace("{error}", r.restart_error ?? ""), "warn");
       } else {
-        toast(t.switchedManualNotice.replace("{name}", r.name), "success");
+        toast(t.switchLocalUnconfirmed.replace("{name}", r.name), "warn");
       }
-      if (!hasDisplayableQuota(get().quotas[id])) {
-        set((s) => ({ loadingQuota: { ...s.loadingQuota, [id]: true } }));
-        for (let attempt = 0; attempt < 10; attempt += 1) {
-          if (attempt > 0) {
-            set((s) => ({ loadingQuota: { ...s.loadingQuota, [id]: true } }));
-            await delay(1000);
-          }
-          await get().refreshQuota(id);
-          if (hasDisplayableQuota(get().quotas[id])) break;
-        }
-      }
+      void get().refreshQuota(r.id);
       return true;
     } catch (e) {
       get().toast(
-        getTexts(get().language).switchFailed.replace("{error}", String(e)),
+        isUnsupportedCredentialError(e) ? getTexts(get().language).unsupportedCredentials
+          : getTexts(get().language).switchFailed.replace("{error}", String(e)),
         "error"
       );
       return false;
@@ -625,7 +583,7 @@ export const useStore = create<AppState>((set, get) => {
       const ok = await api.renameProfile(id, name);
       if (ok) {
         get().toast(getTexts(get().language).renameSuccess, "success");
-        await get().refresh();
+        await get().refresh(true, true);
       }
       return ok;
     } catch (e) {
@@ -714,65 +672,65 @@ export const useStore = create<AppState>((set, get) => {
     }
   },
 
-  refreshQuota: async (id) => {
-    // 单个账号刷新：立即执行，不进队列，保证手动点击响应及时
-    set((s) => ({ loadingQuota: { ...s.loadingQuota, [id]: true } }));
-    try {
-      const info = await api.fetchQuota(id);
-      const q: QuotaInfo = { ...info, fetched_at: Date.now() / 1000, error: null };
-      set((s) => {
-        const quotas = { ...s.quotas, [id]: q };
-        saveCachedQuotas(quotas);
-        return {
-          quotas,
-          recentlyRefreshed: { ...s.recentlyRefreshed, [id]: true },
-        };
-      });
-      // 1 秒后清掉成功标记
-      setTimeout(() => {
+  refreshQuota: (id) => {
+    const profile = get().profiles.find((item) => item.id === id);
+    if (!profile) return Promise.resolve();
+    const hash = profile.cred_hash;
+    const existing = quotaRequests.get(id);
+    if (existing && existing.hash === hash) return existing.promise;
+    const isCurrent = () => quotaRequests.get(id)?.promise === promise &&
+      get().profiles.some((item) => item.id === id && item.cred_hash === hash);
+
+    const promise: Promise<void> = Promise.resolve().then(async () => {
+      try {
+        const info = await api.fetchQuota(id);
+        if (!isCurrent()) return;
+        const q: QuotaInfo = { ...info, fetched_at: Date.now() / 1000, error: null };
         set((s) => {
+          const quotas = { ...s.quotas, [id]: q };
+          saveCachedQuotas(quotas);
+          return { quotas, recentlyRefreshed: { ...s.recentlyRefreshed, [id]: true } };
+        });
+        setTimeout(() => set((s) => {
+          if (s.quotas[id] !== q) return s;
           const { [id]: _drop, ...rest } = s.recentlyRefreshed;
           return { recentlyRefreshed: rest };
+        }), 1000);
+      } catch (e) {
+        if (!isCurrent()) return;
+        set((s) => {
+          const lastQuota = s.quotas[id] ?? {
+            plan_name: null, plan_description: null, plan_status: null,
+            plan_ends_at: null, balances: [],
+          };
+          const quotas = { ...s.quotas, [id]: { ...lastQuota, error: String(e) } };
+          const { [id]: _ok, ...recentlyRefreshed } = s.recentlyRefreshed;
+          saveCachedQuotas(quotas);
+          return { quotas, recentlyRefreshed };
         });
-      }, 1000);
-    } catch (e) {
-      set((s) => {
-        const quotas = {
-          ...s.quotas,
-          [id]:
-            s.quotas[id]?.balances?.length > 0
-              ? { ...s.quotas[id], error: String(e), fetched_at: Date.now() / 1000 }
-              : {
-                  plan_name: null,
-                  plan_description: null,
-                  plan_status: null,
-                  plan_ends_at: null,
-                  balances: [],
-                  error: String(e),
-                  fetched_at: Date.now() / 1000,
-                },
-        };
-        saveCachedQuotas(quotas);
-        // 失败时清掉可能残留的成功标记
-        const { [id]: _ok, ...restOk } = s.recentlyRefreshed;
-        return { quotas, recentlyRefreshed: restOk };
-      });
-    } finally {
-      set((s) => {
-        const { [id]: _drop, ...rest } = s.loadingQuota;
-        return { loadingQuota: rest };
-      });
-    }
+      } finally {
+        if (quotaRequests.get(id)?.promise === promise) {
+          quotaRequests.delete(id);
+          set((s) => {
+            const { [id]: _drop, ...loadingQuota } = s.loadingQuota;
+            return { loadingQuota };
+          });
+        }
+      }
+    });
+    quotaRequests.set(id, { hash, promise });
+    set((s) => ({ loadingQuota: { ...s.loadingQuota, [id]: true } }));
+    return promise;
   },
 
-  refreshAllQuota: async (orderedIds) => {
+  refreshAllQuota: async () => {
     // 进行中跳过，完成后 bump tick 重置定时器倒计时
     if (refreshAllInFlight) return;
     refreshAllInFlight = true;
     try {
       const state = get();
       const { refreshQuota } = state;
-      const ordered = orderedProfilesForRefresh(state, orderedIds);
+      const ordered = orderedProfilesForRefresh(state);
       for (const p of ordered) {
         await refreshQuota(p.id);
       }
@@ -795,14 +753,14 @@ export const useStore = create<AppState>((set, get) => {
     }
   },
 
-  scheduledRefreshAllQuota: async (orderedIds) => {
+  scheduledRefreshAllQuota: async () => {
     // 进行中跳过；tryNoRestartSwitch 时跳过当前活跃账号
     if (refreshAllInFlight) return;
     refreshAllInFlight = true;
     try {
       const state = get();
       const { refreshQuota, tryNoRestartSwitch } = state;
-      const ordered = orderedProfilesForRefresh(state, orderedIds);
+      const ordered = orderedProfilesForRefresh(state);
       for (const p of ordered) {
         if (tryNoRestartSwitch && p.active) continue;
         await refreshQuota(p.id);
@@ -1257,7 +1215,7 @@ export const useStore = create<AppState>((set, get) => {
   toast: (text, kind = "info") => {
     const id = toastSeq++;
     set((s) => ({ toasts: [...s.toasts, { id, text, kind }] }));
-    setTimeout(() => get().dismissToast(id), 2600);
+    setTimeout(() => get().dismissToast(id), kind === "warn" || kind === "error" ? 5200 : 3000);
   },
 
   dismissToast: (id) => {

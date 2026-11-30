@@ -358,8 +358,12 @@ pub fn run() {
                     oauth::handle_deep_link_url(url.as_str());
                 }
             });
-            if let Err(error) = handle.deep_link().register_all() {
-                eprintln!("无法注册 OAuth deep link: {error}");
+            // Never take over ZCode's own zcode:// handler.
+            #[cfg(windows)]
+            if oauth::oauth_available() {
+                if let Err(error) = handle.deep_link().register_all() {
+                    eprintln!("无法注册 Switcher 的 OAuth deep link: {error}");
+                }
             }
             if let Ok(Some(urls)) = handle.deep_link().get_current() {
                 for url in urls {
@@ -398,7 +402,6 @@ pub fn run() {
             restart::zcode_running,
             restart::refresh_zcode_app_server,
             restart::restart_zcode,
-            restart::kill_zcode_for_switch,
             zcode_launcher_scan,
             zcode_launcher_enable,
             zcode_launcher_disable,
@@ -406,6 +409,7 @@ pub fn run() {
             inspect_download_url,
             download_url_to_directory,
             oauth::oauth_init,
+            oauth::oauth_available,
             oauth::oauth_acquire_and_import,
             oauth::oauth_cancel,
         ])

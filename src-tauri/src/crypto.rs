@@ -2,6 +2,8 @@
 //!
 //! ZCode 用 AES-256-GCM 加密 credentials.json 里的敏感字段，格式为：
 //!   enc:v1:<base64url(nonce)>.<base64url(authTag)>.<base64url(ciphertext)>
+//!   enc:v2:<os|env>:<key fingerprint>:<nonce>.<authTag>.<ciphertext>
+//! v2 的 os 密钥只从当前用户的系统凭据库读取，不创建或替换 ZCode 密钥。
 //!
 //! 密钥派生：
 //!   - 优先取环境变量 ZCODE_CREDENTIAL_SECRET
@@ -20,6 +22,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "enc:v1:";
+const OS_PREFIX: &str = "enc:v2:os:";
+const ENV_PREFIX: &str = "enc:v2:env:";
+const ENCRYPTED_PREFIX: &str = "enc:";
+pub const UNSUPPORTED_CREDENTIAL_FORMAT: &str = "UNSUPPORTED_ZCODE_CREDENTIAL_FORMAT";
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const SECRET_ENV: &str = "ZCODE_CREDENTIAL_SECRET";
@@ -92,12 +98,24 @@ fn whoami_fallback() -> String {
     }
 }
 
-/// 解密一个 `enc:v1:...` 字段。非加密串原样返回。
+/// 解密已支持的字段。未知密文格式不能当成明文或发送给上游。
 pub fn decrypt(token: &str) -> Result<String, String> {
+    if let Some(body) = token.strip_prefix(OS_PREFIX) {
+        return decrypt_v2(body, &read_os_key()?);
+    }
+    if let Some(body) = token.strip_prefix(ENV_PREFIX) {
+        return decrypt_v2(body, &managed_key()?);
+    }
+    if token.starts_with(ENCRYPTED_PREFIX) && !is_encrypted(token) {
+        return Err(UNSUPPORTED_CREDENTIAL_FORMAT.into());
+    }
     if !token.starts_with(PREFIX) {
         return Ok(token.to_string());
     }
-    let body = &token[PREFIX.len()..];
+    decrypt_sealed(&token[PREFIX.len()..], &derive_key())
+}
+
+fn decrypt_sealed(body: &str, key_bytes: &[u8; 32]) -> Result<String, String> {
     let parts: Vec<&str> = body.split('.').collect();
     if parts.len() != 3 {
         return Err("密文格式非法".into());
@@ -116,14 +134,108 @@ pub fn decrypt(token: &str) -> Result<String, String> {
     combined.extend_from_slice(&ct_b);
     combined.extend_from_slice(&tag_b);
 
-    let key_bytes = derive_key();
-    let key = Key::<Aes256Gcm>::from_slice(&key_bytes);
+    let key = Key::<Aes256Gcm>::from_slice(key_bytes);
     let cipher = Aes256Gcm::new(key);
     let nonce = Nonce::from_slice(&nonce_b);
     let pt = cipher
         .decrypt(nonce, combined.as_ref())
         .map_err(|_| "解密失败（密钥不匹配？）".to_string())?;
     String::from_utf8(pt).map_err(|e| format!("解出的明文不是 UTF-8：{}", e))
+}
+
+fn decrypt_v2(body: &str, key: &[u8; 32]) -> Result<String, String> {
+    let (fingerprint, sealed) = body.split_once(':').ok_or("v2 密文格式非法")?;
+    if fingerprint.len() != 24
+        || !fingerprint
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err("v2 密钥指纹非法".into());
+    }
+    let actual = format!("{:x}", Sha256::digest(key));
+    if fingerprint != &actual[..24] {
+        return Err("ZCode 凭据密钥不匹配，请确认使用当前 Windows 用户和原数据目录。".into());
+    }
+    decrypt_sealed(sealed, key)
+}
+
+fn managed_key() -> Result<[u8; 32], String> {
+    let secret = env::var(SECRET_ENV).ok().filter(|s| !s.is_empty());
+    let file = env::var_os("ZCODE_CREDENTIAL_SECRET_FILE").filter(|s| !s.is_empty());
+    if secret.is_some() && file.is_some() {
+        return Err("不能同时设置 ZCODE_CREDENTIAL_SECRET 和 ZCODE_CREDENTIAL_SECRET_FILE".into());
+    }
+    let secret = match secret {
+        Some(secret) => secret,
+        None => {
+            let path = match file {
+                Some(path) => std::path::PathBuf::from(path),
+                None => crate::profile::credentials_file()
+                    .map_err(|e| e.to_string())?
+                    .with_file_name("credential-secret"),
+            };
+            let secret = std::fs::read_to_string(path)
+                .map_err(|_| "无法读取 ZCode 凭据密钥文件".to_string())?;
+            if !(32..=4096).contains(&secret.len()) {
+                return Err("ZCode 凭据密钥文件长度非法".into());
+            }
+            secret
+        }
+    };
+    Ok(Sha256::digest(secret.as_bytes()).into())
+}
+
+#[cfg(windows)]
+fn read_os_key() -> Result<[u8; 32], String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Security::Credentials::{
+        CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
+    };
+
+    // @napi-rs/keyring: account = SHA256(path.resolve(credentialsFile));
+    // Windows generic credential target = `${account}.${service}`.
+    let path = crate::profile::credentials_file().map_err(|e| e.to_string())?;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let account = format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()));
+    let target = format!("{}.ZCode Credential Encryption", account);
+    let target: Vec<u16> = std::ffi::OsStr::new(&target)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+    unsafe {
+        CredReadW(
+            PCWSTR(target.as_ptr()),
+            CRED_TYPE_GENERIC,
+            0,
+            &mut credential,
+        )
+        .map_err(|_| {
+            "无法读取 ZCode 系统凭据密钥，请使用登录 ZCode 的 Windows 用户。".to_string()
+        })?;
+        let stored = &*credential;
+        let encoded = if stored.CredentialBlobSize == 86 && !stored.CredentialBlob.is_null() {
+            let blob = std::slice::from_raw_parts(stored.CredentialBlob, 86);
+            let utf16: Vec<u16> = blob
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&utf16).map_err(|_| "ZCode 系统凭据密钥编码非法".to_string())
+        } else {
+            Err("ZCode 系统凭据密钥长度非法".to_string())
+        };
+        CredFree(credential.cast());
+        let encoded = encoded?;
+        b64url(&encoded)?
+            .try_into()
+            .map_err(|_| "ZCode 系统凭据密钥长度非法".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn read_os_key() -> Result<[u8; 32], String> {
+    Err(UNSUPPORTED_CREDENTIAL_FORMAT.into())
 }
 
 /// 用与 ZCode 相同的密钥派生方式加密字符串。
@@ -157,6 +269,22 @@ pub fn encrypt(plain: &str) -> Result<String, String> {
 
 pub fn is_encrypted(token: &str) -> bool {
     token.starts_with(PREFIX)
+        || token.starts_with(ENV_PREFIX)
+        || (cfg!(windows) && token.starts_with(OS_PREFIX))
+}
+
+pub fn ensure_supported_credentials(creds: &Value) -> Result<(), String> {
+    let fields = creds
+        .as_object()
+        .ok_or_else(|| "credentials 必须是 JSON 对象".to_string())?;
+    if fields
+        .values()
+        .filter_map(Value::as_str)
+        .any(|field| field.starts_with(ENCRYPTED_PREFIX) && !is_encrypted(field))
+    {
+        return Err(UNSUPPORTED_CREDENTIAL_FORMAT.into());
+    }
+    Ok(())
 }
 
 fn b64url(s: &str) -> Result<Vec<u8>, String> {
@@ -166,28 +294,43 @@ fn b64url(s: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("base64 解码失败：{}", e))
 }
 
-/// 显式指定供应商时只使用该供应商；老凭据没有此字段时兼容 Z.ai。
-pub fn extract_provider_family(creds: &Value) -> Option<String> {
+/// 保留实际 OAuth 标识以读取对应资料；zai_cn 属于国内 bigmodel family。
+fn extract_oauth_provider(creds: &Value) -> Option<String> {
     if let Some(raw) = creds.get("oauth:active_provider") {
         let plain = decrypt(raw.as_str()?).ok()?;
         return match plain.trim() {
             "zai" => Some("zai".into()),
             "bigmodel" => Some("bigmodel".into()),
+            "zai_cn" => Some("zai_cn".into()),
             _ => None,
         };
     }
-    if creds.get("oauth:zai:user_info").is_none() && creds.get("oauth:bigmodel:user_info").is_some()
-    {
+    if creds.get("oauth:zai:user_info").is_some() {
+        Some("zai".into())
+    } else if creds.get("oauth:zai_cn:user_info").is_some() {
+        Some("zai_cn".into())
+    } else if creds.get("oauth:bigmodel:user_info").is_some() {
         Some("bigmodel".into())
     } else {
         Some("zai".into())
     }
 }
 
+/// 显式指定供应商时只使用该供应商；老凭据没有此字段时兼容 Z.ai。
+pub fn extract_provider_family(creds: &Value) -> Option<String> {
+    extract_oauth_provider(creds).map(|provider| {
+        if provider == "zai_cn" {
+            "bigmodel".into()
+        } else {
+            provider
+        }
+    })
+}
+
 /// 从 credentials.json 解出当前供应商资料，兼容新版 rawProfile 包装。
 pub fn extract_user_info(creds: &Value) -> Option<UserInfo> {
-    let family = extract_provider_family(creds)?;
-    let key = format!("oauth:{}:user_info", family);
+    let provider = extract_oauth_provider(creds)?;
+    let key = format!("oauth:{}:user_info", provider);
     let raw = creds.get(&key).and_then(Value::as_str)?;
     let dec = decrypt(raw).ok()?;
     let info: Value = serde_json::from_str(&dec).ok()?;
@@ -224,4 +367,36 @@ pub fn extract_user_info(creds: &Value) -> Option<UserInfo> {
 pub fn extract_jwt_token(creds: &serde_json::Value) -> Option<String> {
     let raw = creds.get("zcodejwttoken").and_then(|v| v.as_str())?;
     decrypt(raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Produced independently with Node's crypto.createCipheriv('aes-256-gcm').
+    const V2_BODY: &str = "4bb06f8e4e3a7715d201d573:AAECAwQFBgcICQoL.Bd9Pyp518lgJtDUMm092cA.fuiRBGh7vGQUx5fuhzYY15RP0_w";
+
+    #[test]
+    fn v2_matches_zcode_aes_gcm_and_checks_key_fingerprint() {
+        assert_eq!(
+            decrypt_v2(V2_BODY, &[7; 32]).unwrap(),
+            "fixture-current-user"
+        );
+        assert!(decrypt_v2(V2_BODY, &[8; 32]).is_err());
+        assert!(decrypt_v2(&V2_BODY.replace("4bb06f", "invalid"), &[7; 32]).is_err());
+        assert!(decrypt_v2(&V2_BODY.replace("Bd9P", "Ad9P"), &[7; 32]).is_err());
+        assert!(decrypt_v2(&V2_BODY.replace("fuiR", "euiR"), &[7; 32]).is_err());
+        assert!(decrypt_v2("missing-envelope", &[7; 32]).is_err());
+    }
+
+    #[test]
+    fn legacy_credentials_still_roundtrip_and_unknown_formats_stay_blocked() {
+        let encrypted = encrypt("旧账号 fixture").unwrap();
+        assert!(encrypted.starts_with(PREFIX));
+        assert_eq!(decrypt(&encrypted).unwrap(), "旧账号 fixture");
+        for token in ["enc:v2:fixture", "enc:v2:unknown:fixture", "enc:v3:fixture"] {
+            assert_eq!(decrypt(token).unwrap_err(), UNSUPPORTED_CREDENTIAL_FORMAT);
+            assert!(ensure_supported_credentials(&serde_json::json!({ "token": token })).is_err());
+        }
+    }
 }
